@@ -9,7 +9,7 @@ By integrating publicly available economic datasets, this analysis examines the 
 
 ## Research Objectives
 
-- Examine long-term trends in wages and consumer prices.
+- Examine long term trends in wages and consumer prices.
 - Determine whether wage growth has kept pace with inflation.
 - Calculate inflation-adjusted hourly earnings.
 - Identify periods of declining purchasing power.
@@ -20,7 +20,7 @@ By integrating publicly available economic datasets, this analysis examines the 
 
 | Source | Dataset | Format |
 |---|---|---|
-| Federal Reserve Economic Data (FRED) | Average Hourly Earnings of Private-Sector Employees | CSV |
+| Federal Reserve Economic Data (FRED) | Average Hourly Earnings of Private Sector Employees | CSV |
 | Bureau of Labor Statistics (BLS) | Consumer Price Index for All Urban Consumers (CPI-U) | JSON / REST API |
 
 The analysis covers the New York metropolitan area from 2015 through 2025.
@@ -51,7 +51,7 @@ The project follows the OSEMN data science framework.
 - Indexed wages and consumer prices to a common 2015 baseline.
 - Calculated annual wage growth and inflation rates.
 - Examined annual wage growth gaps.
-- Calculated inflation-adjusted hourly earnings in constant 2015 dollars.
+- Calculated inflation adjusted hourly earnings in constant 2015 dollars.
 
 ### 4. Model
 
@@ -61,7 +61,7 @@ The project follows the OSEMN data science framework.
 
 ### 5. Interpret
 
-- Evaluated long-term purchasing power.
+- Evaluated long term purchasing power.
 - Identified periods of economic pressure.
 - Communicated findings through statistical summaries and visualizations.
 - Considered methodological limitations and implications.
