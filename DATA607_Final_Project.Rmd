@@ -1,0 +1,325 @@
+---
+title: "Are New Yorkers Keeping Up? Inflation, Wage Growth, and Purchasing Power"
+author: "Zaina Hassan"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, fig.width = 9, fig.height = 4.8)
+library(tidyverse)
+library(httr)
+library(jsonlite)
+library(scales)
+theme_set(theme_minimal(base_size = 13))
+```
+
+# Introduction
+
+Living in New York can be expensive, and an increase in hourly earnings does not necessarily mean that workers can afford more. I chose this topic to understand the difference between nominal wage growth and actual purchasing power using public economic data. This project follows the OSEMN workflow: obtain, scrub, explore, model, and interpret.
+
+**Research question:** Have average private sector hourly earnings in the New York metropolitan area kept pace with consumer price inflation between 2015 and 2025?
+
+The analysis compares annual wage growth with inflation and measures how much purchasing power has changed since 2015. Housing costs are included in the broad consumer price index, but housing affordability is not measured separately.
+
+# Data Acquisition
+
+The first source is the [FRED annual average hourly earnings series](https://fred.stlouisfed.org/series/SMU36356200500000003A), originally produced by the Bureau of Labor Statistics (BLS) Current Employment Statistics program. The second is the [BLS public API](https://www.bls.gov/developers/), which provides the not seasonally adjusted all items CPI-U series `CUURS12ASA0` for the New York area. These are two acquisition formats: CSV and JSON API. Both originate from BLS programs, but measure different economic quantities. 
+
+Both datasets represent the New York/Newark-Jersey City metropolitan area rather than the five boroughs of New York City alone. The wage data measure average hourly earnings of private-sector employees, while the CPI data measure changes in consumer prices experienced by urban consumers. Although the datasets represent the same general metropolitan region, differences in geographic boundaries and population coverage may affect their comparability.
+
+```{r wages}
+wage_file <- "SMU36356200500000003A.csv"
+wage_url <- "https://fred.stlouisfed.org/graph/fredgraph.csv?id=SMU36356200500000003A"
+if (!file.exists(wage_file)) {
+  download.file(wage_url, wage_file, mode = "wb")
+}
+wage_raw <- read_csv(wage_file, show_col_types = FALSE)
+head(wage_raw)
+```
+
+The API is queried in blocks of no more than ten years, which avoids the need for a registration key. Raw responses are saved locally so the analysis can be reproduced without another API request. 
+
+```{r cpi-api}
+get_cpi <- function(start, end) {
+
+  path <- paste0("bls_cpi_", start, "_", end, ".json")
+
+  if (!file.exists(path)) {
+
+    response <- POST(
+      "https://api.bls.gov/publicAPI/v2/timeseries/data/",
+      config = httr::config(http_version = 2L),
+      body = list(
+        seriesid = list("CUURS12ASA0"),
+        startyear = as.character(start),
+        endyear = as.character(end)
+      ),
+      encode = "json",
+      timeout(60)
+    )
+
+    stop_for_status(response)
+
+    raw <- content(response, as = "text", encoding = "UTF-8")
+    check <- fromJSON(raw)
+
+    if (check$status != "REQUEST_SUCCEEDED" ||
+        length(check$Results$series$data) == 0 ||
+        nrow(check$Results$series$data[[1]]) == 0) {
+      stop(paste("BLS request failed:",
+                 paste(check$message, collapse = "; ")))
+    }
+
+    writeLines(raw, path, useBytes = TRUE)
+  }
+
+  parsed <- fromJSON(path)
+
+  stopifnot(parsed$status == "REQUEST_SUCCEEDED")
+
+  as_tibble(parsed$Results$series$data[[1]])
+}
+
+cpi_raw <- bind_rows(
+  get_cpi(2015, 2024),
+  get_cpi(2025, 2025)
+)
+
+head(cpi_raw %>% select(year, period, value))
+```
+
+### Data Acquisition Challenge
+
+While retrieving CPI data through the BLS API, I encountered an HTTP/2 framing error caused by an invalid response header. To resolve this issue, I modified the API request to use HTTP/1.1 through the `httr` package. This allowed me to successfully retrieve the JSON data. I also saved the API responses as local JSON files to improve reproducibility and avoid unnecessary API requests when rerunning the analysis.
+
+# Data Cleaning and Transformation
+
+The wage series is already annual. CPI is reported monthly, so I calculate annual means from monthly observations and use an official annual average (M13) if supplied by BLS. Incomplete years without an official annual average are excluded from the primary analysis rather than silently treating missing months as zero or as a complete year.
+
+```{r clean}
+wages <- wage_raw %>%
+  transmute(
+    year = year(observation_date),
+    wage = SMU36356200500000003A
+  ) %>%
+  filter(between(year, 2015, 2025), !is.na(wage))
+cpi_clean <- cpi_raw %>%
+  transmute(year = as.integer(year), period, cpi = as.numeric(value)) %>%
+  filter(between(year, 2015, 2025), !is.na(cpi)) %>%
+  distinct(year, period, .keep_all = TRUE)
+cpi_monthly <- cpi_clean %>% filter(period %in% sprintf("M%02d", 1:12))
+cpi_annual <- cpi_monthly %>%
+  group_by(year) %>%
+  summarise(
+    months = n(),
+    monthly_mean = mean(cpi),
+    .groups = "drop"
+  ) %>%
+  left_join(
+    cpi_clean %>%
+      filter(period == "M13") %>%
+      select(year, official_cpi = cpi),
+    by = "year"
+  ) %>%
+  mutate(
+    # Official 2025 annual CPI published by BLS
+    # https://www.bls.gov/regions/northeast/data/xg-tables/ro2xgcpiny.htm
+    official_cpi = if_else(
+      year == 2025,
+      coalesce(official_cpi, 345.511),
+      official_cpi
+    ),
+    cpi = coalesce(
+      official_cpi,
+      if_else(months == 12, monthly_mean, NA_real_)
+    )
+  )
+
+knitr::kable(
+  cpi_annual,
+  digits = 2,
+  caption = "CPI coverage and annual averages"
+)
+```
+
+### Handling Missing CPI Data
+
+During the data cleaning process, I identified that 2025 contained only 11 monthly CPI observations. Further investigation revealed that October CPI data were unavailable due to a lapse in federal appropriations. However, the Bureau of Labor Statistics published an official annual CPI average of 345.511 for the New York-Newark-Jersey City metropolitan area. I incorporated this published value to retain 2025 in the analysis without imputing the missing monthly observation. This illustrates the importance of investigating missing data before excluding observations from an analysis.
+
+```{r merge}
+stopifnot(!anyDuplicated(wages$year), !anyDuplicated(cpi_annual$year))
+coverage <- full_join(wages, cpi_annual, by = "year") %>% arrange(year)
+knitr::kable(coverage %>% select(year, wage, months, cpi), digits = 2)
+econ <- coverage %>% filter(!is.na(wage), !is.na(cpi)) %>% arrange(year)
+stopifnot(nrow(econ) >= 8, first(econ$year) == 2015,
+          all(diff(econ$year) == 1), all(econ$wage > 0), all(econ$cpi > 0))
+econ <- econ %>% mutate(
+  wage_index = 100 * wage / first(wage),
+  price_index = 100 * cpi / first(cpi),
+  real_wage = wage * first(cpi) / cpi,
+  wage_growth = 100 * (wage / lag(wage) - 1),
+  inflation = 100 * (cpi / lag(cpi) - 1),
+  growth_gap = wage_growth - inflation,
+  real_growth = 100 * (real_wage / lag(real_wage) - 1))
+growth <- econ %>% filter(!is.na(growth_gap))
+last_year <- max(econ$year)
+nominal_change <- last(econ$wage_index) - 100
+price_change <- last(econ$price_index) - 100
+real_change <- 100 * (last(econ$real_wage) / first(econ$real_wage) - 1)
+```
+
+The usable analysis period is 2015–2025. Both series have usable annual values through 2025. Real wages are expressed in 2015 dollars. The wage growth gap is measured in percentage points, while real wage growth is calculated directly from inflation adjusted earnings.
+
+# Exploratory Data Analysis
+
+```{r descriptive}
+knitr::kable(econ %>% select(year, wage, cpi, real_wage, wage_growth, inflation, growth_gap), digits = 2)
+knitr::kable(growth %>% summarise(across(c(wage_growth, inflation, growth_gap),
+                                        list(mean = mean, sd = sd, min = min, max = max))), digits = 2)
+```
+
+```{r indexed-trends}
+econ %>% select(year, `Hourly earnings` = wage_index, `Consumer prices` = price_index) %>%
+  pivot_longer(-year, names_to = "series", values_to = "index") %>%
+  ggplot(aes(year, index, color = series)) +
+  geom_line(linewidth = 1.2) + geom_point(size = 2) +
+  scale_color_manual(values = c("Hourly earnings" = "#176B87", "Consumer prices" = "#B65D28")) +
+  scale_x_continuous(breaks = econ$year) +
+  labs(title = "Nominal Wage Growth and Consumer Prices",
+       subtitle = "Both series indexed to 100 in 2015", x = NULL, y = "Index", color = NULL) +
+  theme(legend.position = "bottom")
+```
+
+Indexing puts wages and prices on the same scale without using a misleading dual axis. Over the observed period, nominal wages changed by 32.6% and consumer prices by 32.6%.
+
+
+```{r growth-gap}
+growth %>%
+  ggplot(aes(year, growth_gap, fill = growth_gap >= 0)) +
+  geom_col(width = .7) +
+  geom_hline(yintercept = 0, color = "grey35") +
+  scale_fill_manual(
+    values = c("TRUE" = "#176B87", "FALSE" = "#B65D28"),
+    guide = "none"
+  ) +
+  scale_x_continuous(breaks = growth$year) +
+  labs(
+    title = "Inflation Outpaced Wage Growth From 2022 to 2024",
+    subtitle = "Negative values indicate that prices grew faster than wages",
+    x = NULL,
+    y = "Wage growth minus inflation (percentage points)"
+  )
+```
+
+Wage growth fell below inflation in 3 of 10 observed annual comparisons. The largest shortfall occurred in 2022, when wage growth fell behind inflation by 3.89 percentage points.
+
+The consecutive negative growth gaps from 2022 through 2024 indicate that the decline in purchasing power was not limited to a single year. Although wage growth exceeded inflation again in 2025, this improvement did not fully restore the purchasing power lost during the previous three years. These findings demonstrate that rising nominal wages do not necessarily translate into greater purchasing power.
+
+```{r real-wages}
+ggplot(econ, aes(year, real_wage)) +
+  geom_hline(yintercept = first(econ$real_wage), linetype = "dashed", color = "grey50") +
+  geom_line(color = "#176B87", linewidth = 1.2) + geom_point(color = "#176B87", size = 2.5) +
+  scale_x_continuous(breaks = econ$year) + scale_y_continuous(labels = label_dollar()) +
+  labs(title = "Purchasing Power Remains Below Its 2021 Peak",
+       subtitle = "Dashed line represents purchasing power in 2015",
+       x = NULL, y = "Hourly earnings in 2015 dollars")
+```
+
+Adjusting hourly earnings for inflation provides a more meaningful representation of workers' purchasing power. Real hourly earnings increased from \$30.02 in 2015 to approximately $32.26 in 2021. However, rising consumer prices subsequently reduced these gains, bringing purchasing power close to its original level by 2024. Although real earnings began to recover in 2025, they remained below their 2021 peak. This suggests that increases in nominal earnings have not consistently translated into improvements in purchasing power.
+
+```{r cumulative change summary table}
+change_summary <- tibble(
+  Measure = c(
+    "Nominal hourly earnings",
+    "Consumer prices",
+    "Real hourly earnings"
+  ),
+  `Cumulative change (%)` = c(
+    nominal_change,
+    price_change,
+    real_change
+  )
+)
+
+knitr::kable(
+  change_summary,
+  digits = 2,
+  caption = "Cumulative Economic Changes, 2015–2025"
+)
+```
+
+
+# Statistical Analysis
+
+## Paired comparison of wage growth and inflation
+
+I use a paired t-test because wage growth and inflation are observed for the same years. The null hypothesis is that the mean annual growth gap is zero; the alternative is that it differs from zero. The significance level is 0.05. This is an exploratory test because consecutive annual observations may not be independent and the sample is small.
+
+```{r paired-test}
+paired_test <- t.test(growth$wage_growth, growth$inflation, paired = TRUE)
+paired_test
+```
+
+The mean gap is 0 percentage points, with a 95% confidence interval of -1.47 to 1.46 percentage points. The p-value is 0.996. At the 5% level, I fail to reject the null hypothesis under the test assumptions. Failure to reject does not establish that wage growth and inflation are equal.
+
+## Real wage trend
+
+```{r regression}
+trend_model <- lm(real_wage ~ I(year - 2015), data = econ)
+summary(trend_model)
+confint(trend_model)
+```
+
+The estimated annual change in real hourly earnings is 0.003 dollars per year. This describes a linear trend rather than a causal effect or a forecast.
+
+Although linear regression provides an estimate of the overall trend in real wages, purchasing power did not change consistently throughout the study period. The descriptive analysis reveals distinct periods of growth and decline that a single linear trend may not adequately capture.
+
+## New technique: Autocorrelation diagnostics
+
+Time series observations may be related to earlier observations. I use an autocorrelation function (ACF) to examine whether regression residuals are correlated across years. This is an additional technique beyond ordinary regression and helps assess whether standard independence assumptions are reasonable.
+
+```{r acf}
+acf(residuals(trend_model), lag.max = min(4, nrow(econ) - 1),
+    main = "Autocorrelation of real wage trend residuals")
+lag_one <- as.numeric(acf(residuals(trend_model), lag.max = 1, plot = FALSE)$acf[2])
+lag_one
+```
+
+The lag one residual autocorrelation is 0.67. The dashed bounds are approximate reference limits. With so few annual observations, the diagnostic has limited power; neither the regression nor the paired test should be treated as definitive evidence of a long-run population relationship.
+
+
+# Conclusion and Economic Implications
+
+Between 2015 and 2025, nominal hourly earnings changed by 32.6% while consumer prices changed by 32.6%. After adjusting for inflation, purchasing power increased by 0%. This indicates that average hourly earnings outpaced consumer prices over the full observed period. However, the annual growth-gap chart shows why the overall change should not be interpreted as a uniform experience across years.
+
+The statistical comparison produced a p-value of 0.996. The descriptive change in purchasing power is the main finding; the statistical results provide additional context subject to the small sample and time-series assumptions.
+
+Although nominal hourly earnings increased considerably over the study period, rising consumer prices offset much of this increase. The annual trends reveal that purchasing power initially improved through 2021 before declining during the following years. This highlights the difference between earning more money and being able to afford more goods and services.
+Overall, this analysis demonstrates the importance of evaluating wage growth alongside inflation. These findings can help policymakers, employers, and workers better understand economic conditions, compensation growth, and changes in purchasing power across the New York metropolitan area.
+
+## Limitations
+
+Average private-sector hourly earnings are not median wages, household income, or take-home pay. Changes in the composition of employment can influence the average. CPI-U represents a broad consumer basket and does not capture every household's spending pattern. The wage and CPI metropolitan boundaries may differ, and annual aggregation hides monthly changes. The analysis does not establish causation or measure housing affordability separately.
+
+## Data integration challenge
+
+The two sources have different structures and frequencies: annual CSV observations and nested monthly JSON records. I addressed this by extracting the API records, checking monthly coverage, converting CPI to annual values, and validating the year-level join. This also avoids silently using an incomplete year. The saved raw files allow the analysis to be reproduced even when the API is unavailable.
+
+# References and reproducibility
+
+- Federal Reserve Bank of St. Louis, FRED: [Average Hourly Earnings series](https://fred.stlouisfed.org/series/SMU36356200500000003A).
+- U.S. Bureau of Labor Statistics: [Public Data API](https://www.bls.gov/developers/), CPI-U series CUURS12ASA0.
+- U.S. Bureau of Labor Statistics: [Consumer Price Index methodology](https://www.bls.gov/opub/hom/cpi/).
+- U.S. Bureau of Labor Statistics. [Historical Consumer Price Index Data](https://www.bls.gov/regions/northeast/data/xg-tables/ro2xgcpiny.htm).
+
+
+The report uses relative file paths and public data. The R Markdown file, wage CSV, and both cached JSON responses should be committed together to GitHub.
+
+```{r session}
+sessionInfo()
+```
